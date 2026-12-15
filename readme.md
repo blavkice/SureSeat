@@ -38,7 +38,7 @@ sureseat/
 
 ### Prerequisites
 
-- Python 3.8+
+- Python 3.9+
 - Gmail account with App Password
 
 ### Local install
@@ -82,7 +82,7 @@ to a local `./data` directory (created on first run) so they survive restarts.
 
 ```bash
 docker build -t sureseat .
-docker run -p 8501:8501 -v "$(pwd)/data:/app/data" \
+docker run --hostname sureseat -p 127.0.0.1:8501:8501 -v "$(pwd)/data:/app/data" \
   -e SURESEAT_PLACES_FILE=/app/data/places.json \
   -e SURESEAT_CREDS_FILE=/app/data/.creds \
   sureseat
@@ -98,9 +98,9 @@ docker run -p 8501:8501 -v "$(pwd)/data:/app/data" \
 | `SURESEAT_IMAP_SERVER` | `imap.gmail.com`    | IMAP server for email polling          |
 | `SURESEAT_MAX_WORKERS` | `5`                 | Parallel confirmation requests         |
 
-> Note: credentials are encrypted with a key derived from hostname + user. The
-> Compose file pins the container hostname so the encrypted file stays readable
-> across rebuilds.
+> Note: credentials are encrypted with a key derived from hostname + user. Both
+> commands pin the container hostname so the encrypted file stays readable across
+> rebuilds. The app has no login, so the port is only published on this machine.
 
 ## Configuration
 

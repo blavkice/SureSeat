@@ -6,6 +6,10 @@ __pycache__
 *.py[cod]
 *.egg-info
 .streamlit/.creds
+.streamlit/secrets.toml
+venv
+env
+ENV
 places.json
 data
 *.log

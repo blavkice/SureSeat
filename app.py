@@ -9,14 +9,16 @@ import random
 import signal
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timedelta
 
 import pandas as pd
 import streamlit as st
 
-from sureseat.config import API_BATCH_SIZE, MAX_WORKERS, ORARI, ORARI_DISPLAY
-from sureseat.booking import BookingClient, EmailClient
+from sureseat.config import (API_BATCH_SIZE, CONFIRM_WINDOW, MAX_WORKERS, ORARI,
+                             ORARI_DISPLAY)
+from sureseat.booking import BookingClient, EmailClient, MailError
 from sureseat.booking.api import build_session
 from sureseat.crypto import CredentialStore
 from sureseat.storage import PlacesStore
@@ -46,15 +48,107 @@ def get_email_client():
     return client
 
 
-# Time-slot callbacks
+# Sidebar callbacks
 
-def on_start_change(idx):
-    new_start = st.session_state[f"start_{idx}"]
-    start_idx = ORARI.index(new_start)
-    new_end = ORARI[(start_idx + 8) % len(ORARI)]
-    st.session_state.time_slots[idx]["start"] = new_start
-    st.session_state.time_slots[idx]["end"] = new_end
-    st.session_state[f"end_{idx}"] = new_end
+def on_clear_credentials():
+    credential_store.clear()
+    for key in ("email_user", "email_pass", "email_input", "pass_input"):
+        st.session_state[key] = ""
+
+
+# Time slots. Widgets are keyed by the slot's id, not its position, so removing
+# or resetting slots never leaves another slot's times on screen.
+
+def new_slot(start, end):
+    return {"id": uuid.uuid4().hex, "start": start, "end": end}
+
+
+def on_start_change(slot):
+    slot["start"] = st.session_state[f"start_{slot['id']}"]
+    slot["end"] = ORARI[(ORARI.index(slot["start"]) + 8) % len(ORARI)]
+    st.session_state[f"end_{slot['id']}"] = slot["end"]
+
+
+def on_end_change(slot):
+    slot["end"] = st.session_state[f"end_{slot['id']}"]
+
+
+# Confirmation
+
+def _find_row(reservation, history, rows):
+    """Pick which of ``rows`` a confirmation email belongs to, or ``None``.
+
+    Without readable times any row of that day will do: every email gets its
+    own row, so all of the day's bookings still end up confirmed.
+    """
+    for i in rows:
+        if history[i]["Date"] != reservation.date:
+            continue
+        slot = f"{reservation.start}-{reservation.end}"
+        if not reservation.start or history[i]["TimeSlot"] == slot:
+            return i
+    return None
+
+
+def _confirm_bookings(history, booking_client, email_client, on_update):
+    """Confirm pending ``history`` rows as their emails arrive.
+
+    Confirmations run in the background while the inbox keeps being checked.
+    Returns the last mailbox error, or an empty string.
+    """
+    deadline = time.time() + CONFIRM_WINDOW
+    links = {}    # row -> link of the email claimed by that row
+    running = {}  # future -> row
+    mail_error = ""
+
+    def submit(row):
+        future = executor.submit(booking_client.confirm, links[row], deadline)
+        running[future] = row
+
+    def collect(timeout):
+        done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
+        for future in done:
+            row = running.pop(future)
+            ok, error = future.result()
+            if ok:
+                history[row].update(Status="CONFIRMED", Confirmed=True)
+            elif ok is None and time.time() < deadline:
+                history[row]["Status"] = "Retry..."
+                submit(row)
+            else:
+                history[row]["Status"] = f"Error: {error}"
+                del links[row]
+        if done:
+            on_update(deadline)
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        while time.time() < deadline and not all(r["Confirmed"] for r in history):
+            on_update(deadline)
+            try:
+                found = email_client.poll()
+                mail_error = ""
+            except MailError as exc:
+                found, mail_error = [], str(exc)
+            for reservation in found:
+                free = [i for i, r in enumerate(history)
+                        if not r["Confirmed"] and i not in links]
+                row = _find_row(reservation, history, free)
+                if row is not None:
+                    links[row] = reservation.link
+                    history[row]["Status"] = "Validating..."
+                    submit(row)
+            if running:
+                collect(timeout=1)
+            else:
+                time.sleep(1)
+        while running:
+            collect(timeout=None)
+
+    for record in history:
+        if not record["Confirmed"] and not record["Status"].startswith("Error"):
+            record["Status"] = "Timeout"
+    on_update(deadline)
+    return mail_error
 
 
 def _confirm_links(tasks, booking_client):
@@ -81,7 +175,9 @@ st.title("SureSeat")
 if "history" not in st.session_state:
     st.session_state.history = []
 if "time_slots" not in st.session_state:
-    st.session_state.time_slots = [{"start": "14:00", "end": "18:00"}]
+    st.session_state.time_slots = [new_slot("14:00", "18:00")]
+for slot in st.session_state.time_slots:
+    slot.setdefault("id", uuid.uuid4().hex)
 if "places" not in st.session_state:
     st.session_state.places = places_store.load()
 if "email_user" not in st.session_state:
@@ -104,13 +200,16 @@ with st.sidebar:
     with st.expander("Email Settings", expanded=not st.session_state.email_user):
         email_user = st.text_input("Gmail Address", value=st.session_state.email_user,
                                     key="email_input")
-        email_pass = st.text_input("App Password", value=st.session_state.email_pass,
-                                   type="password", key="pass_input",
+        # The stored password is never sent back to the browser.
+        email_pass = st.text_input("App Password", type="password", key="pass_input",
+                                   placeholder="Saved" if st.session_state.email_pass else "",
                                    help="Generate at: https://myaccount.google.com/apppasswords")
 
         col_save, col_clear = st.columns(2)
         with col_save:
             if st.button("Save", use_container_width=True):
+                if not email_pass and email_user == st.session_state.email_user:
+                    email_pass = st.session_state.email_pass
                 if email_user and email_pass:
                     st.session_state.email_user = email_user
                     st.session_state.email_pass = email_pass
@@ -121,10 +220,8 @@ with st.sidebar:
                 else:
                     st.error("Please fill both fields")
         with col_clear:
-            if st.button("Clear", use_container_width=True):
-                st.session_state.email_user = ""
-                st.session_state.email_pass = ""
-                st.rerun()
+            st.button("Clear", use_container_width=True,
+                      on_click=on_clear_credentials)
 
     st.subheader("Places")
 
@@ -214,32 +311,32 @@ with col3:
 
 st.subheader("Time Slots")
 for idx, slot in enumerate(st.session_state.time_slots):
+    start_key, end_key = f"start_{slot['id']}", f"end_{slot['id']}"
+    st.session_state.setdefault(start_key, slot["start"])
+    st.session_state.setdefault(end_key, slot["end"])
     col_a, col_b, col_c = st.columns([3, 3, 1])
     with col_a:
         st.selectbox(f"Start {idx + 1}", ORARI,
                      format_func=lambda x: ORARI_DISPLAY[ORARI.index(x)],
-                     index=ORARI.index(slot["start"]), key=f"start_{idx}",
-                     on_change=on_start_change, args=(idx,))
+                     key=start_key, on_change=on_start_change, args=(slot,))
     with col_b:
-        if f"end_{idx}" not in st.session_state:
-            st.session_state[f"end_{idx}"] = slot["end"]
         st.selectbox(f"End {idx + 1}", ORARI,
                      format_func=lambda x: ORARI_DISPLAY[ORARI.index(x)],
-                     key=f"end_{idx}")
+                     key=end_key, on_change=on_end_change, args=(slot,))
     with col_c:
         if len(st.session_state.time_slots) > 1:
-            if st.button("X", key=f"remove_{idx}", help="Remove slot"):
+            if st.button("X", key=f"remove_{slot['id']}", help="Remove slot"):
                 st.session_state.time_slots.pop(idx)
                 st.rerun()
 
 slot_btn_col1, slot_btn_col2, _ = st.columns([2, 2, 6])
 with slot_btn_col1:
     if st.button("Add Slot", use_container_width=True):
-        st.session_state.time_slots.append({"start": "09:00", "end": "13:00"})
+        st.session_state.time_slots.append(new_slot("09:00", "13:00"))
         st.rerun()
 with slot_btn_col2:
     if st.button("Reset Slots", use_container_width=True):
-        st.session_state.time_slots = [{"start": "14:00", "end": "18:00"}]
+        st.session_state.time_slots = [new_slot("14:00", "18:00")]
         st.rerun()
 
 st.divider()
@@ -265,6 +362,14 @@ if launch_btn:
     else:
         booking_client = BookingClient(get_http_session())
         email_client = get_email_client()
+
+        # Without the inbox nothing could be confirmed, so check it first.
+        try:
+            with st.spinner("Connecting to the inbox..."):
+                email_client.start_watching()
+        except MailError as exc:
+            st.error(f"Could not read the inbox, nothing was booked: {exc}")
+            st.stop()
 
         st.session_state.history = []
         for d in dates:
@@ -299,6 +404,8 @@ if launch_btn:
                         ok, msg = future.result()
                         if ok:
                             st.session_state.history[i]["Status"] = "Sent"
+                        elif ok is None:
+                            st.session_state.history[i]["Status"] = f"Sent ({msg})"
                         else:
                             st.session_state.history[i]["Status"] = f"Error: {msg}"
                             st.session_state.history[i]["Confirmed"] = True
@@ -309,53 +416,22 @@ if launch_btn:
 
             status.update(label="Requests sent.", state="complete")
 
-        time.sleep(2)
         status_text = st.empty()
-        start_time = time.time()
-        timeout = 30
+
+        def show_progress(deadline):
+            left = max(0, int(deadline - time.time()))
+            status_text.write(f"Checking inbox... ({left}s left)")
+            dashboard.dataframe(pd.DataFrame(st.session_state.history))
 
         try:
-            while (time.time() - start_time) < timeout:
-                pending = [i for i, r in enumerate(st.session_state.history)
-                           if not r["Confirmed"]
-                           and r["Status"] in ("Sent", "Retry...", "Validating...")]
-                if not pending:
-                    break
-
-                status_text.write(
-                    f"Checking inbox... ({int(timeout - (time.time() - start_time))}s left)")
-
-                found = email_client.find_confirmations(hours=1, use_persistent=True)
-                validation_tasks = []
-                for reservation in found:
-                    for idx in pending:
-                        record = st.session_state.history[idx]
-                        if reservation.matches(record["Date"],
-                                               *record["TimeSlot"].split("-")):
-                            st.session_state.history[idx]["Status"] = "Validating..."
-                            validation_tasks.append({"index": idx, "link": reservation.link})
-
-                dashboard.dataframe(pd.DataFrame(st.session_state.history))
-
-                if validation_tasks:
-                    status_text.write(f"Confirming {len(validation_tasks)} reservation(s)...")
-                    for index, ok, _ in _confirm_links(validation_tasks, booking_client):
-                        if ok:
-                            st.session_state.history[index]["Status"] = "CONFIRMED"
-                            st.session_state.history[index]["Confirmed"] = True
-                        elif not st.session_state.history[index]["Confirmed"]:
-                            st.session_state.history[index]["Status"] = "Retry..."
-                    dashboard.dataframe(pd.DataFrame(st.session_state.history))
-
-                time.sleep(4)
+            mail_error = _confirm_bookings(st.session_state.history, booking_client,
+                                           email_client, show_progress)
         finally:
             email_client.close()
 
         status_text.success("Finished.")
-        for i, r in enumerate(st.session_state.history):
-            if not r["Confirmed"] and r["Status"] in ("Sent", "Retry...", "Validating..."):
-                st.session_state.history[i]["Status"] = "Timeout"
-        dashboard.dataframe(pd.DataFrame(st.session_state.history))
+        if mail_error:
+            st.error(f"Could not read the inbox: {mail_error}")
         st.success("Process completed")
 
 
@@ -365,8 +441,15 @@ if validate_btn:
     if not email_pass:
         st.error("No password.")
     else:
-        with st.spinner("Searching emails from last 3 hours..."):
-            found = get_email_client().find_confirmations(hours=3)
+        email_client = get_email_client()
+        try:
+            with st.spinner("Searching emails from last 3 hours..."):
+                found = email_client.find_confirmations(hours=3)
+        except MailError as exc:
+            st.error(f"Could not read the inbox: {exc}")
+            st.stop()
+        finally:
+            email_client.close()
 
         if not found:
             st.warning("No confirmation emails found in the last 3 hours.")

@@ -33,4 +33,6 @@ def load_months(path=None):
 
 
 MONTHS = load_months()
-MONTHS_PATTERN = "|".join(re.escape(m) for m in MONTHS.keys())
+MONTHS_PATTERN = "|".join(
+    re.escape(m) for m in sorted(MONTHS, key=len, reverse=True)
+)

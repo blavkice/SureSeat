@@ -3,13 +3,16 @@
 :class:`EmailClient` owns an optional persistent IMAP connection (useful when
 polling the inbox in a loop) and knows how to:
 
-* search for confirmation emails and extract their date, times and link;
+* watch the inbox for confirmation emails that arrive after a given moment;
+* search recent confirmation emails and extract their date, times and link;
 * delete Affluences emails to keep the inbox clean.
 """
 
 import email
+import html
 import imaplib
 import re
+import time
 from dataclasses import dataclass
 from datetime import date as date_cls, datetime, timedelta
 
@@ -19,29 +22,50 @@ from ..i18n import MONTHS, MONTHS_PATTERN
 _LINK_RE = re.compile(
     r"(https://affluences\.com.*?/reservation/confirm\?reservationToken=[a-zA-Z0-9-]+)"
 )
-_DATE_RE = re.compile(
-    rf"(\d{{1,2}})\s+({MONTHS_PATTERN})\s+(\d{{4}})", re.IGNORECASE
+# "19 dicembre 2026", "19. Dezember 2026", "19 de diciembre de 2026"
+_DAY_FIRST_RE = re.compile(
+    rf"\b(?P<day>\d{{1,2}})(?:\.|er|º|°)?\s+(?:de\s+)?(?P<month>{MONTHS_PATTERN})"
+    rf"\s+(?:de\s+)?(?P<year>\d{{4}})\b", re.IGNORECASE
 )
+# "December 19, 2026"
+_MONTH_FIRST_RE = re.compile(
+    rf"\b(?P<month>{MONTHS_PATTERN})\s+(?P<day>\d{{1,2}}),?\s+(?P<year>\d{{4}})\b",
+    re.IGNORECASE
+)
+# "09:00 alle 13:00", "9h00 - 13h00", "2:00 PM to 6:00 PM"
+_TIME = r"\b(\d{1,2})[:h.](\d{2})\b(?:\s*([ap])\.?m\b\.?)?"
+_SLOT_RE = re.compile(_TIME + r"[^\d]{1,15}?" + _TIME, re.IGNORECASE)
+# The slot directly follows the date; times further on are something else.
+_SLOT_DISTANCE = 60
+
+_HIDDEN_RE = re.compile(r"<(style|script)\b.*?</\1>|<!--.*?-->", re.IGNORECASE | re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
-_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_UID_RE = re.compile(rb"\bUID (\d+)")
+_FROM_AFFLUENCES = '(OR FROM "no-reply@affluences.com" FROM "Affluences")'
+
+
+class MailError(Exception):
+    """The mailbox could not be read."""
 
 
 @dataclass
 class Reservation:
-    """A confirmation email's parsed date, times and confirmation link."""
+    """A confirmation email's parsed date, times and confirmation link.
+
+    ``start`` and ``end`` are empty when the email's times were not readable.
+    """
     date: date_cls
     link: str
     start: str = ""
     end: str = ""
 
-    def matches(self, date, start, end):
-        """Whether this email is for the given slot.
 
-        Falls back to the date alone when the email's times were not readable.
-        """
-        if self.date != date:
-            return False
-        return not self.start or (self.start, self.end) == (start, end)
+def _decode(part):
+    payload = part.get_payload(decode=True) or b""
+    try:
+        return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+    except LookupError:  # unknown charset name
+        return payload.decode("utf-8", errors="replace")
 
 
 def _parse_body(msg):
@@ -49,34 +73,39 @@ def _parse_body(msg):
     if msg.is_multipart():
         for part in msg.walk():
             if part.get_content_type() == "text/html":
-                payload = part.get_payload(decode=True)
-                if payload:
-                    return payload.decode(errors="ignore")
+                body = _decode(part)
+                if body:
+                    return body
         return ""
-    payload = msg.get_payload(decode=True)
-    return payload.decode(errors="ignore") if payload else ""
+    return _decode(msg)
+
+
+def _to_24h(hour, minute, meridiem):
+    hour = int(hour)
+    if meridiem:
+        hour = hour % 12 + (12 if meridiem.lower() == "p" else 0)
+    return f"{hour:02d}:{minute}"
 
 
 def _extract_reservation(body):
     """Return a :class:`Reservation` from an email body, or ``None``."""
-    m_date = _DATE_RE.search(body)
     m_link = _LINK_RE.search(body)
+    text = html.unescape(_TAG_RE.sub(" ", _HIDDEN_RE.sub(" ", body)))
+    text = " ".join(text.split())
+    m_date = _DAY_FIRST_RE.search(text) or _MONTH_FIRST_RE.search(text)
     if not (m_date and m_link):
         return None
     try:
-        day = int(m_date.group(1))
-        month = MONTHS.get(m_date.group(2).lower(), 0)
-        year = int(m_date.group(3))
-        when = datetime(year, month, day).date()
+        when = date_cls(int(m_date["year"]), MONTHS.get(m_date["month"].lower(), 0),
+                        int(m_date["day"]))
     except ValueError:
         return None
-    link = m_link.group(1).replace("&amp;", "&")
-    # The slot follows the date, e.g. "19 dicembre 2026 dalle 09:00 alle 13:00".
-    times = _TIME_RE.findall(_TAG_RE.sub(" ", body[m_date.end():]))[:2]
-    if len(times) < 2:
-        return Reservation(date=when, link=link)
-    start, end = (f"{int(h):02d}:{m}" for h, m in times)
-    return Reservation(date=when, link=link, start=start, end=end)
+
+    start = end = ""
+    m_slot = _SLOT_RE.search(text[m_date.end():m_date.end() + _SLOT_DISTANCE])
+    if m_slot:
+        start, end = _to_24h(*m_slot.groups()[:3]), _to_24h(*m_slot.groups()[3:])
+    return Reservation(date=when, link=m_link.group(1), start=start, end=end)
 
 
 class EmailClient:
@@ -87,30 +116,43 @@ class EmailClient:
         self.app_password = app_password
         self.server = server or config.IMAP_SERVER
         self._persistent = None
+        self._next_uid = None
 
     # -- connection management ---------------------------------------------
 
     def _connect(self):
-        mail = imaplib.IMAP4_SSL(self.server)
+        mail = imaplib.IMAP4_SSL(self.server, timeout=config.IMAP_TIMEOUT)
         mail.login(self.user, self.app_password)
         return mail
 
-    def _persistent_connection(self):
-        """Return a live persistent connection, (re)connecting as needed."""
-        if self._persistent is None:
-            try:
+    def _with_mail(self, action):
+        """Run ``action(mail)`` on the persistent connection.
+
+        A connection that went stale is reopened once. Raises
+        :class:`MailError` if the mailbox still cannot be used.
+        """
+        reused = self._persistent is not None
+        try:
+            if not reused:
                 self._persistent = self._connect()
-            except Exception:
-                return None
-        else:
+            return action(self._persistent)
+        except (imaplib.IMAP4.error, OSError) as exc:
+            self._drop()
+            if reused:
+                return self._with_mail(action)
+            detail = exc.args[0] if exc.args else exc
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            raise MailError(str(detail)) from exc
+
+    def _drop(self):
+        """Forget a broken connection without waiting for the server."""
+        if self._persistent is not None:
             try:
-                self._persistent.noop()
+                self._persistent.shutdown()
             except Exception:
-                try:
-                    self._persistent = self._connect()
-                except Exception:
-                    self._persistent = None
-        return self._persistent
+                pass
+            self._persistent = None
 
     def close(self):
         """Close the persistent connection if one is open."""
@@ -123,60 +165,76 @@ class EmailClient:
 
     # -- queries -----------------------------------------------------------
 
-    def find_confirmations(self, hours=None, use_persistent=False):
-        """Find confirmation reservations.
+    def start_watching(self):
+        """Log in and make :meth:`poll` ignore everything already received."""
+        def action(mail):
+            _, data = mail.status("INBOX", "(UIDNEXT)")
+            match = re.search(rb"UIDNEXT (\d+)", data[0] or b"")
+            if not match:
+                raise imaplib.IMAP4.error("Inbox status unavailable")
+            return int(match.group(1))
+        self._next_uid = self._with_mail(action)
 
-        ``hours``: when set, search emails received in the last N hours;
-        otherwise search ``UNSEEN`` emails. ``use_persistent`` reuses the
-        long-lived connection (faster for polling loops).
-        """
-        mail = None
-        try:
-            if use_persistent:
-                mail = self._persistent_connection()
-                if not mail:
-                    return []
-            else:
-                mail = self._connect()
+    def poll(self):
+        """Return the confirmations received since the last call, newest first."""
+        def action(mail):
+            # Selecting again is what makes the server show new messages.
+            self._select(mail)
+            # "n:*" always includes the last message, even when it is older.
+            uids = [u for u in self._search(mail, f"UID {self._next_uid}:*")
+                    if u >= self._next_uid]
+            return uids, self._fetch(mail, uids)
+        uids, messages = self._with_mail(action)
+        if uids:
+            self._next_uid = max(uids) + 1
+        return [r for _, r in messages]
 
-            mail.select("inbox")
+    def find_confirmations(self, hours):
+        """Return the confirmations received in the last ``hours`` hours."""
+        oldest = time.time() - hours * 3600
+        # SINCE only knows whole days, in the server's time zone.
+        since = imaplib.Time2Internaldate(oldest - 86400)[1:12].strip()
 
-            if hours is not None:
-                since = (datetime.now() - timedelta(hours=hours)).strftime("%d-%b-%Y")
-                queries = [
-                    f'(SINCE {since} FROM "no-reply@affluences.com")',
-                    f'(SINCE {since} FROM "Affluences")',
-                ]
-            else:
-                queries = [
-                    '(UNSEEN FROM "no-reply@affluences.com")',
-                    '(UNSEEN FROM "Affluences")',
-                ]
+        def action(mail):
+            self._select(mail)
+            return self._fetch(mail, self._search(mail, f"SINCE {since}"))
+        return [r for received, r in self._with_mail(action) if received >= oldest]
 
-            ids = []
-            for query in queries:
-                _, messages = mail.search(None, query)
-                if messages[0]:
-                    ids = messages[0].split()
-                    break
+    @staticmethod
+    def _select(mail):
+        status, data = mail.select("INBOX", readonly=True)
+        if status != "OK":
+            raise imaplib.IMAP4.error(data[0])
 
-            found = []
-            for email_id in ids:
-                # BODY.PEEK[] does not set the \Seen flag, so retries still match.
-                _, data = mail.fetch(email_id, "(BODY.PEEK[])")
-                msg = email.message_from_bytes(data[0][1])
-                reservation = _extract_reservation(_parse_body(msg))
-                if reservation:
-                    found.append(reservation)
-            return found
-        except Exception:
+    @staticmethod
+    def _search(mail, criteria):
+        _, data = mail.uid("SEARCH", f"{criteria} {_FROM_AFFLUENCES}")
+        return [int(u) for u in (data[0] or b"").split()]
+
+    @staticmethod
+    def _fetch(mail, uids):
+        """Fetch ``uids`` in one request as ``(received, Reservation)``, newest first."""
+        if not uids:
             return []
-        finally:
-            if not use_persistent and mail is not None:
-                try:
-                    mail.logout()
-                except Exception:
-                    pass
+        # BODY.PEEK[] leaves the messages unread.
+        _, data = mail.uid("FETCH", ",".join(map(str, uids)),
+                           "(UID INTERNALDATE BODY.PEEK[])")
+        found = []
+        for i, item in enumerate(data):
+            if not isinstance(item, tuple):
+                continue
+            # Attributes may come before or after the body.
+            after = data[i + 1] if i + 1 < len(data) else b""
+            meta = item[0] + (after if isinstance(after, bytes) else b"")
+            uid, received = _UID_RE.search(meta), imaplib.Internaldate2tuple(meta)
+            reservation = _extract_reservation(
+                _parse_body(email.message_from_bytes(item[1])))
+            if reservation:
+                found.append((int(uid.group(1)) if uid else 0,
+                              time.mktime(received) if received else time.time(),
+                              reservation))
+        found.sort(key=lambda entry: entry[0], reverse=True)
+        return [(received, reservation) for _, received, reservation in found]
 
     def delete_affluences_emails(self, days=7):
         """Delete Affluences emails from the last ``days`` days.
@@ -192,8 +250,6 @@ class EmailClient:
             queries = [
                 f'(SINCE {since} FROM "no-reply@affluences.com")',
                 f'(SINCE {since} FROM "Affluences")',
-                f'(SINCE {since} SUBJECT "prenotazione")',
-                f'(SINCE {since} SUBJECT "reservation")',
             ]
             ids = set()
             for query in queries:

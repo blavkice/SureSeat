@@ -2,7 +2,8 @@ services:
   sureseat:
     build: .
     ports:
-      - "8501:8501"
+      # this machine only: the app has no login
+      - "127.0.0.1:8501:8501"
     volumes:
       # persist saved places and encrypted credentials across restarts.
       - ./data:/app/data
@@ -10,7 +11,8 @@ services:
       # store user data inside the mounted volume.
       - SURESEAT_PLACES_FILE=/app/data/places.json
       - SURESEAT_CREDS_FILE=/app/data/.creds
-      # the credential key is derived from hostname + user; pin the hostname
-      # so the encrypted file stays readable across container rebuilds
-      - HOSTNAME=sureseat
-    restart: unless-stopped
+    # the credential key is derived from hostname + user; pin the hostname
+    # so the saved credentials stay readable across container rebuilds
+    hostname: sureseat
+    # "Stop App" exits cleanly, so it is not restarted
+    restart: on-failure

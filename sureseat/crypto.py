@@ -52,8 +52,11 @@ class CredentialStore:
         try:
             if not os.path.exists(self.path):
                 return None, None
+            self._restrict()
             with open(self.path, "r") as f:
                 content = json.load(f)
+            if not isinstance(content, dict):
+                return None, None
             email = decrypt(content.get("email", ""))
             password = decrypt(content.get("password", ""))
             if email and password:
@@ -69,8 +72,27 @@ class CredentialStore:
             if directory:
                 os.makedirs(directory, exist_ok=True)
             payload = {"email": encrypt(email), "password": encrypt(password)}
-            with open(self.path, "w") as f:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                self._restrict()
                 json.dump(payload, f)
             return True
+        except (OSError, KeyError):  # KeyError: the current UID has no user name
+            return False
+
+    def clear(self):
+        """Delete the saved credentials. Returns ``True`` when none are left."""
+        try:
+            os.remove(self.path)
+        except FileNotFoundError:
+            pass
         except OSError:
             return False
+        return True
+
+    def _restrict(self):
+        """Make the file readable by its owner only (best effort)."""
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass

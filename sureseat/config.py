@@ -23,6 +23,12 @@ CREDENTIALS_FILE = os.environ.get("SURESEAT_CREDS_FILE", ".streamlit/.creds")
 
 IMAP_SERVER = os.environ.get("SURESEAT_IMAP_SERVER", "imap.gmail.com")
 
+# Seconds before a stalled mail connection is given up.
+IMAP_TIMEOUT = 10
+
+# Seconds to wait for confirmation emails after booking.
+CONFIRM_WINDOW = 30
+
 # --- Concurrency -----------------------------------------------------------
 
 MAX_WORKERS = int(os.environ.get("SURESEAT_MAX_WORKERS", "5"))
