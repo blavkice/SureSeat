@@ -10,10 +10,10 @@ Automated reservation system targeting the Affluences booking platform. After de
 
 - Direct API booking via reverse-engineered endpoints
 - Automated email confirmation harvesting (IMAP search with multilingual date parsing)
-- Concurrent validation using headless Chrome instances (ThreadPoolExecutor)
+- Concurrent confirmation via direct POST requests, no browser needed
 - Machine-tied credential obfuscation (no plaintext password on disk)
 - Persistent state management with JSON storage
-- Built-in rate limiting and daemon conflict resolution
+- Built-in rate limiting
 - HTTP connection pooling for faster API requests
 - Persistent IMAP connections for efficient email polling
 - Inbox cleanup for Affluences emails
@@ -26,14 +26,12 @@ The logic is split into a small package, keeping `app.py` as a thin UI layer:
 app.py                      Streamlit UI and flow orchestration
 sureseat/
   config.py                 Constants and environment-driven configuration
-  i18n.py                   Multilingual month / keyword tables (from CSV)
+  i18n.py                   Multilingual month table (from CSV)
   crypto.py                 Machine-tied credential storage
   storage.py                Saved places persistence
-  chrome.py                 Chrome/Chromium discovery and headless options
   booking/
     api.py                  Affluences reservation HTTP client
     email_client.py         IMAP confirmation harvesting and inbox cleanup
-    validator.py            Headless-Chrome confirmation of reservation links
 ```
 
 ## Installation
@@ -41,7 +39,6 @@ sureseat/
 ### Prerequisites
 
 - Python 3.8+
-- Chrome or Chromium browser installed
 - Gmail account with App Password
 
 ### Local install
@@ -69,7 +66,7 @@ The app is then available at http://localhost:8501.
 
 ## Running with Docker
 
-Docker bundles Python, Chromium and the matching driver, so nothing needs to be
+Docker bundles Python and all dependencies, so nothing needs to be
 installed on the host beyond Docker itself.
 
 ### With Docker Compose (recommended)
@@ -96,15 +93,10 @@ docker run -p 8501:8501 -v "$(pwd)/data:/app/data" \
 
 | Variable               | Default             | Purpose                                |
 | ---------------------- | ------------------- | -------------------------------------- |
-| `CHROME_BINARY`        | autodetected        | Path to the Chrome/Chromium binary     |
-| `CHROMEDRIVER_PATH`    | webdriver-manager   | Path to a preinstalled chromedriver    |
 | `SURESEAT_PLACES_FILE` | `places.json`       | Where saved places are stored          |
 | `SURESEAT_CREDS_FILE`  | `.streamlit/.creds` | Where encrypted credentials are stored |
 | `SURESEAT_IMAP_SERVER` | `imap.gmail.com`    | IMAP server for email polling          |
-| `SURESEAT_MAX_WORKERS` | `5`                 | Parallel Selenium validation workers   |
-
-Inside Docker, `CHROME_BINARY` and `CHROMEDRIVER_PATH` are preset to the system
-Chromium, so no driver is downloaded at runtime.
+| `SURESEAT_MAX_WORKERS` | `5`                 | Parallel confirmation requests         |
 
 > Note: credentials are encrypted with a key derived from hostname + user. The
 > Compose file pins the container hostname so the encrypted file stays readable
@@ -180,13 +172,6 @@ To book multiple slots per day (e.g., morning + afternoon):
 
 ## Troubleshooting
 
-### Chrome Issues
-
-If you encounter Chrome daemon conflicts:
-
-- The app automatically kills stale Chrome processes before starting
-- If issues persist, click "Close App" in sidebar to clean up
-
 ### Email Not Receiving Confirmations
 
 - Check spam folder
@@ -201,13 +186,10 @@ If you encounter Chrome daemon conflicts:
 
 ## Notes
 
-- **Language**: Supports 10 languages (English, Spanish, French, Portuguese, German, Italian, Dutch, Polish, Russian, Turkish). Configuration files:
-  - `months.csv` - month names for email date parsing
-  - `keywords.csv` - button labels and success messages for web scraping
+- **Language**: Supports 10 languages (English, Spanish, French, Portuguese, German, Italian, Dutch, Polish, Russian, Turkish). Month names for email date parsing are in `months.csv`
 - **Rate Limiting**: The app includes delays between requests to avoid rate limiting
 - **Quota**: Affluences has booking quotas - respect their limits
 - **Email**: Only works with Gmail (uses IMAP)
-- **Browser**: Requires Chrome/Chromium installed
 
 ## Contributing
 

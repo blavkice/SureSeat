@@ -1,12 +1,16 @@
 """HTTP client for the Affluences reservation API."""
 
 import random
+import re
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .. import config
+
+_TOKEN_RE = re.compile(r"reservationToken=([a-zA-Z0-9-]+)")
 
 
 def build_session():
@@ -32,7 +36,7 @@ def random_headers():
 
 
 class BookingClient:
-    """Submits booking requests for a resource over a shared HTTP session."""
+    """Books and confirms reservations over a shared HTTP session."""
 
     def __init__(self, session=None):
         self.session = session or build_session()
@@ -61,3 +65,38 @@ class BookingClient:
             return False, "Not Reserved"
         except requests.RequestException:
             return False, "Connection Error"
+
+    def confirm(self, link, max_retries=2):
+        """Confirm the reservation behind an emailed confirmation ``link``.
+
+        Sends the same POST as the Affluences confirmation page.
+        Returns ``(ok: bool, error: str)``.
+        """
+        match = _TOKEN_RE.search(link)
+        if not match:
+            return False, "No reservation token in link"
+
+        url = config.AFFLUENCES_CONFIRM_URL.format(token=match.group(1))
+        error = ""
+        # Safe to repeat: a second confirm answers "reservation_already_confirmed".
+        for attempt in range(max_retries + 1):
+            if attempt:
+                time.sleep(0.3)
+            try:
+                res = self.session.post(url, headers=random_headers(),
+                                        json={}, timeout=10)
+            except requests.RequestException:
+                error = "Connection Error"
+                continue
+
+            if res.status_code in (200, 201, 204):
+                return True, ""
+            try:
+                error = res.json()["error"]
+            except (ValueError, KeyError, TypeError):
+                error = f"HTTP {res.status_code}"
+            if error == "reservation_already_confirmed":
+                return True, ""
+            if res.status_code < 500:
+                break
+        return False, error

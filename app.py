@@ -15,9 +15,8 @@ from datetime import datetime, timedelta
 import pandas as pd
 import streamlit as st
 
-from sureseat import chrome
 from sureseat.config import API_BATCH_SIZE, MAX_WORKERS, ORARI, ORARI_DISPLAY
-from sureseat.booking import BookingClient, EmailClient, Validator
+from sureseat.booking import BookingClient, EmailClient
 from sureseat.booking.api import build_session
 from sureseat.crypto import CredentialStore
 from sureseat.storage import PlacesStore
@@ -26,13 +25,7 @@ places_store = PlacesStore()
 credential_store = CredentialStore()
 
 
-# Cached resources
-
-@st.cache_resource(show_spinner=False)
-def get_driver_path():
-    """ChromeDriver path, resolved once per session."""
-    return chrome.resolve_driver_path()
-
+# Shared clients
 
 def get_http_session():
     if "http_session" not in st.session_state:
@@ -64,17 +57,19 @@ def on_start_change(idx):
     st.session_state[f"end_{idx}"] = new_end
 
 
-def _validate_links(tasks, driver_path):
-    """Run a batch of {'index', 'link'} validations in parallel."""
-    validator = Validator(driver_path)
+def _confirm_links(tasks, booking_client):
+    """Confirm a batch of {'index', 'link'} in parallel.
+
+    Returns a list of ``(index, ok, error)``.
+    """
     results = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {
-            executor.submit(validator.validate, t["link"], t["index"]): t
+            executor.submit(booking_client.confirm, t["link"]): t["index"]
             for t in tasks
         }
         for future in as_completed(futures):
-            results.append(future.result())
+            results.append((futures[future], *future.result()))
     return results
 
 
@@ -173,7 +168,6 @@ with st.sidebar:
     st.divider()
     if st.button("Stop App", type="secondary", use_container_width=True,
                  help="Stop the Streamlit server"):
-        chrome.kill_stale_processes()
         st.warning("Stopping server...")
         time.sleep(0.5)
         os.kill(os.getpid(), signal.SIGTERM)
@@ -269,18 +263,6 @@ if launch_btn:
     if not email_pass:
         st.error("No password.")
     else:
-        with st.spinner("Cleaning up stale Chrome processes..."):
-            chrome.kill_stale_processes()
-            time.sleep(0.5)
-
-        driver_path = get_driver_path()
-        if not driver_path:
-            st.error("Failed to load ChromeDriver")
-            st.stop()
-        if not chrome.find_chrome_binary():
-            st.error("Chrome not found. Install Google Chrome and restart the app.")
-            st.stop()
-
         booking_client = BookingClient(get_http_session())
         email_client = get_email_client()
 
@@ -347,20 +329,22 @@ if launch_btn:
                 validation_tasks = []
                 for reservation in found:
                     for idx in pending:
-                        if st.session_state.history[idx]["Date"] == reservation.date:
+                        record = st.session_state.history[idx]
+                        if reservation.matches(record["Date"],
+                                               *record["TimeSlot"].split("-")):
                             st.session_state.history[idx]["Status"] = "Validating..."
                             validation_tasks.append({"index": idx, "link": reservation.link})
 
                 dashboard.dataframe(pd.DataFrame(st.session_state.history))
 
                 if validation_tasks:
-                    status_text.write(f"Launching {len(validation_tasks)} selenium browsers...")
-                    for res in _validate_links(validation_tasks, driver_path):
-                        if res.success:
-                            st.session_state.history[res.index]["Status"] = "CONFIRMED"
-                            st.session_state.history[res.index]["Confirmed"] = True
-                        else:
-                            st.session_state.history[res.index]["Status"] = "Retry..."
+                    status_text.write(f"Confirming {len(validation_tasks)} reservation(s)...")
+                    for index, ok, _ in _confirm_links(validation_tasks, booking_client):
+                        if ok:
+                            st.session_state.history[index]["Status"] = "CONFIRMED"
+                            st.session_state.history[index]["Confirmed"] = True
+                        elif not st.session_state.history[index]["Confirmed"]:
+                            st.session_state.history[index]["Status"] = "Retry..."
                     dashboard.dataframe(pd.DataFrame(st.session_state.history))
 
                 time.sleep(4)
@@ -381,18 +365,6 @@ if validate_btn:
     if not email_pass:
         st.error("No password.")
     else:
-        with st.spinner("Cleaning up stale Chrome processes..."):
-            chrome.kill_stale_processes()
-            time.sleep(0.5)
-
-        driver_path = get_driver_path()
-        if not driver_path:
-            st.error("Failed to load ChromeDriver")
-            st.stop()
-        if not chrome.find_chrome_binary():
-            st.error("Chrome not found. Install Google Chrome and restart the app.")
-            st.stop()
-
         with st.spinner("Searching emails from last 3 hours..."):
             found = get_email_client().find_confirmations(hours=3)
 
@@ -407,13 +379,14 @@ if validate_btn:
             progress_text.write(f"Validating {len(tasks)} reservation(s)...")
 
             validated, failed = [], []
-            for res in _validate_links(tasks, driver_path):
-                when = dates_by_index[res.index]
-                if res.success:
+            booking_client = BookingClient(get_http_session())
+            for index, ok, error in _confirm_links(tasks, booking_client):
+                when = dates_by_index[index]
+                if ok:
                     validated.append({"Date": when, "Status": "VALIDATED"})
                 else:
                     failed.append({"Date": when, "Status": "FAILED",
-                                   "Error": res.error or "Unknown error"})
+                                   "Error": error or "Unknown error"})
 
             if validated:
                 st.success(f"Successfully validated {len(validated)} reservation(s)!")

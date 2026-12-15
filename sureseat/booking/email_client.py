@@ -3,7 +3,7 @@
 :class:`EmailClient` owns an optional persistent IMAP connection (useful when
 polling the inbox in a loop) and knows how to:
 
-* search for confirmation emails and extract ``(date, link)`` pairs;
+* search for confirmation emails and extract their date, times and link;
 * delete Affluences emails to keep the inbox clean.
 """
 
@@ -22,13 +22,26 @@ _LINK_RE = re.compile(
 _DATE_RE = re.compile(
     rf"(\d{{1,2}})\s+({MONTHS_PATTERN})\s+(\d{{4}})", re.IGNORECASE
 )
+_TAG_RE = re.compile(r"<[^>]+>")
+_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
 
 
 @dataclass
 class Reservation:
-    """A confirmation email's parsed date and confirmation link."""
+    """A confirmation email's parsed date, times and confirmation link."""
     date: date_cls
     link: str
+    start: str = ""
+    end: str = ""
+
+    def matches(self, date, start, end):
+        """Whether this email is for the given slot.
+
+        Falls back to the date alone when the email's times were not readable.
+        """
+        if self.date != date:
+            return False
+        return not self.start or (self.start, self.end) == (start, end)
 
 
 def _parse_body(msg):
@@ -58,7 +71,12 @@ def _extract_reservation(body):
     except ValueError:
         return None
     link = m_link.group(1).replace("&amp;", "&")
-    return Reservation(date=when, link=link)
+    # The slot follows the date, e.g. "19 dicembre 2026 dalle 09:00 alle 13:00".
+    times = _TIME_RE.findall(_TAG_RE.sub(" ", body[m_date.end():]))[:2]
+    if len(times) < 2:
+        return Reservation(date=when, link=link)
+    start, end = (f"{int(h):02d}:{m}" for h, m in times)
+    return Reservation(date=when, link=link, start=start, end=end)
 
 
 class EmailClient:
